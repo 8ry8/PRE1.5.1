@@ -21,8 +21,29 @@
     // server budget, so extra attempts cannot multiply the wait. Remove this
     // line (or set it to "") to go back to a single model with no fallback.
     // Flash-Lite's own default is the even lighter `minimal`.
-    "GEMINI_FALLBACK_MODEL": "gemini-3.5-flash-lite"
+    "GEMINI_FALLBACK_MODEL": "gemini-3.5-flash-lite",
+    // Mixed into every session's credential-version fingerprint. Bump this to
+    // any new value (e.g. "2") and redeploy to revoke every existing session
+    // at once, without rotating the passwords themselves. Rotating
+    // OWNER_USERNAME, OWNER_PASSWORD, or RELAY_ACCESS_TOKEN also changes the
+    // fingerprint automatically. Non-secret on purpose: it contains no
+    // credential material, only a generation marker.
+    "SESSION_CREDENTIAL_VERSION": "1"
   },
+  // Strongly consistent session store: holds only SHA-256 hashes of session
+  // tokens, creation timestamps, credential-version fingerprints, and login
+  // rate-limit windows. Never receives a raw token, username, or password.
+  "durable_objects": {
+    "bindings": [
+      { "name": "SESSIONS", "class_name": "RelaySessions" }
+    ]
+  },
+  // SQLite-backed Durable Object class; the class is exported from worker.mjs.
+  // Verify your Cloudflare plan supports Durable Objects before deploying
+  // (see docs/relay-session-operations.md for plan and usage-charge notes).
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RelaySessions"] }
+  ],
   "ratelimits": [
     {
       "name": "GEMINI_LIMITER",
@@ -32,5 +53,6 @@
   ],
   // Do not collect prompts or credentials in application logs.
   "observability": { "enabled": false }
-  // GEMINI_API_KEY and RELAY_ACCESS_TOKEN are secrets, never vars here.
+  // GEMINI_API_KEY, RELAY_ACCESS_TOKEN, OWNER_USERNAME, and OWNER_PASSWORD
+  // are secrets, never vars here.
 }

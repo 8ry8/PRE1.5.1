@@ -44,6 +44,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RELAY_ACCESS_TOKEN: ${{ secrets.RELAY_ACCESS_TOKEN }}
+          OWNER_USERNAME: ${{ secrets.OWNER_USERNAME }}
+          OWNER_PASSWORD: ${{ secrets.OWNER_PASSWORD }}
 
       - name: Install locked dependencies
         run: npm ci
@@ -70,13 +72,19 @@ jobs:
           secrets: |
             GEMINI_API_KEY
             RELAY_ACCESS_TOKEN
+            OWNER_USERNAME
+            OWNER_PASSWORD
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RELAY_ACCESS_TOKEN: ${{ secrets.RELAY_ACCESS_TOKEN }}
+          OWNER_USERNAME: ${{ secrets.OWNER_USERNAME }}
+          OWNER_PASSWORD: ${{ secrets.OWNER_PASSWORD }}
           WRANGLER_SEND_METRICS: "false"
 
-      - name: Report URL and verify Gemini access (no text generation)
+      - name: Report URL and verify owner sign-in and Gemini access (no text generation)
         run: node scripts/relay-deploy-check.mjs verify
         env:
           RELAY_URL: ${{ steps.worker.outputs.deployment-url }}
           RELAY_ACCESS_TOKEN: ${{ secrets.RELAY_ACCESS_TOKEN }}
+          OWNER_USERNAME: ${{ secrets.OWNER_USERNAME }}
+          OWNER_PASSWORD: ${{ secrets.OWNER_PASSWORD }}
