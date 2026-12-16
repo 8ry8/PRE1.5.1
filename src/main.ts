@@ -34,7 +34,7 @@ import {
   exportTypeScript,
 } from './exporters';
 import { WorkspaceStore } from './store';
-import { GeminiRelay, type RelayConnectionStatus } from './ai/gemini';
+import { GeminiRelay, loginToRelay, RelayHttpError, type RelayConnectionStatus } from './ai/gemini';
 import geminiSetupGuide from '../docs/gemini-setup.md?raw';
 import './styles.css';
 
@@ -56,20 +56,43 @@ interface AppState {
   stressFindings: ReturnType<typeof stressTest>;
   driftFindings: string[];
   relayUrl: string;
+  relayUsername: string;
   connection: RelayConnectionStatus | null;
   connecting: boolean;
+  sessionUnverified: boolean;
   refining: boolean;
   extractingContext: boolean;
   shareWithGemini: boolean;
 }
 
 const RELAY_URL_KEY = 'pre-gemini-relay-url';
-// This adapter holds only the separate relay password, in memory for this page.
+// Persistent but opaque: the only credential this browser ever stores is the
+// session token minted by /api/login. The owner username, owner password,
+// and relay access password are entered at sign-in and never persisted.
+const SESSION_TOKEN_KEY = 'pre-gemini-relay-session';
+// The live session for this page, alongside the adapter below. Neither is
+// added to AppState, workspace storage, or exports.
+let sessionToken: string | null = null;
+// This adapter holds only the opaque session token, in memory for this page.
 // It is never added to AppState, workspace storage, or exports.
 let connectedRelay: GeminiRelay | null = null;
 
 function savedRelayUrl(): string {
   try { return localStorage.getItem(RELAY_URL_KEY) ?? ''; } catch { return ''; }
+}
+
+function savedSessionToken(): string | null {
+  try {
+    const token = localStorage.getItem(SESSION_TOKEN_KEY);
+    return token && /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+  } catch {
+    // Blocked storage simply means no remembered session; the app must boot.
+    return null;
+  }
+}
+
+function clearStoredSession(): void {
+  try { localStorage.removeItem(SESSION_TOKEN_KEY); } catch { /* Blocked storage: nothing was stored. */ }
 }
 
 const store = new WorkspaceStore();
@@ -99,8 +122,10 @@ let state: AppState = {
   stressFindings: [],
   driftFindings: [],
   relayUrl: savedRelayUrl(),
+  relayUsername: '',
   connection: null,
   connecting: false,
+  sessionUnverified: false,
   refining: false,
   extractingContext: false,
   shareWithGemini: false,
@@ -404,9 +429,9 @@ function connectionView(): string {
       <section class="panel setup-panel">
         <div class="panel-heading"><div><span class="panel-kicker">01 / ONE-TIME SERVER SETUP</span><h3>Where do I put my API key?</h3></div></div>
         <ol class="setup-steps">
-          <li><strong>Deploy without a terminal.</strong><p>Add the four private repository secrets from the setup guide, then run <strong>GitHub Actions → Deploy private Gemini relay</strong> on <code>main</code>. The workflow deploys the Worker, configures its secrets, and checks Gemini access. The guide also includes a manual setup option.</p><p><a href="https://github.com/8ry8/PRE1.5.1/settings/secrets/actions" target="_blank" rel="noopener noreferrer">Open private repository secrets ↗</a> · <a href="https://github.com/8ry8/PRE1.5.1/actions/workflows/gemini-relay.yml" target="_blank" rel="noopener noreferrer">Open relay deployment workflow ↗</a></p></li>
+          <li><strong>Deploy without a terminal.</strong><p>Add the six private repository secrets from the setup guide (<code>CLOUDFLARE_API_TOKEN</code>, <code>CLOUDFLARE_ACCOUNT_ID</code>, <code>GEMINI_API_KEY</code>, <code>RELAY_ACCESS_TOKEN</code>, <code>OWNER_USERNAME</code>, <code>OWNER_PASSWORD</code>), then run <strong>GitHub Actions → Deploy private Gemini relay</strong> on <code>main</code>. The workflow deploys the Worker with its session store, configures its secrets, and checks Gemini access. The guide also includes a manual setup option.</p><p><a href="https://github.com/8ry8/PRE1.5.1/settings/secrets/actions" target="_blank" rel="noopener noreferrer">Open private repository secrets ↗</a> · <a href="https://github.com/8ry8/PRE1.5.1/actions/workflows/gemini-relay.yml" target="_blank" rel="noopener noreferrer">Open relay deployment workflow ↗</a></p></li>
           <li><strong>Your Gemini key stays in a Worker secret.</strong><p>The deployment workflow sets this for you. For manual setup in Cloudflare, open <strong>Workers &amp; Pages → pre-gemini-relay → Settings → Variables and Secrets</strong>. Add a <strong>Secret</strong> named <code>GEMINI_API_KEY</code> and paste your key there.</p></li>
-          <li><strong>Protect the relay with a different password.</strong><p>The workflow also sets your chosen secret named <code>RELAY_ACCESS_TOKEN</code>: a random password of at least 32 characters. Do not reuse the Gemini key. Anyone with this password can spend your API quota.</p></li>
+          <li><strong>Sign-in uses layered credentials.</strong><p>The workflow also sets three more secrets: the random <code>RELAY_ACCESS_TOKEN</code> password (32–256 non-space ASCII characters, never the Gemini key) plus your dedicated <code>OWNER_USERNAME</code> and <code>OWNER_PASSWORD</code>. All three are required at sign-in; anyone with them can spend your API quota, so keep them private.</p></li>
           <li><strong>Set the origin and model.</strong><p>Set <code>ALLOWED_ORIGIN</code> to this website’s origin: <code>${escapeHtml(window.location.origin)}</code> (no path or trailing slash). Set <code>GEMINI_MODEL</code> to a model available to your key. Then connect below.</p></li>
         </ol>
         <button class="button button-secondary" data-action="download-gemini-guide">Download step-by-step setup guide</button>
@@ -414,16 +439,19 @@ function connectionView(): string {
       </section>
       <section class="panel connection-panel">
         <div class="panel-heading"><div><span class="panel-kicker">02 / CONNECT THIS BROWSER</span><h3>Private Gemini relay</h3></div><span class="pill ${state.connection ? 'pill-success' : 'pill-neutral'}">${state.connection ? 'Connected' : 'Not connected'}</span></div>
-        ${state.connection ? `<div class="annotation-box"><p>Connected to <strong>${escapeHtml(state.connection.model)}</strong> via <code>${escapeHtml(connectedRelay?.url ?? '')}</code>. Key and model access checked; generation still depends on quota and billing.</p></div>` : ''}
+        ${state.connection ? `<div class="annotation-box"><p>Connected to <strong>${escapeHtml(state.connection.model)}</strong> via <code>${escapeHtml(connectedRelay?.url ?? '')}</code>. This browser remembers the connection with an opaque session token; <strong>Sign out</strong> revokes it here and on the server. Key and model access checked; generation still depends on quota and billing.</p></div>` : ''}
+        ${!state.connection && state.sessionUnverified ? `<div class="annotation-box"><p>Your saved session exists but could not be verified because the relay is unreachable. Nothing was cleared — choose <strong>Re-check saved session</strong> to try again.</p></div>` : ''}
         <fieldset class="input-fields" ${busy() ? 'disabled' : ''}>
-          <legend class="sr-only">Relay connection details</legend>
+          <legend class="sr-only">Relay sign-in details</legend>
           <label class="field-label" for="relay-url">Worker URL<input id="relay-url" class="text-input" type="url" value="${escapeHtml(state.relayUrl)}" placeholder="https://pre-gemini-relay.your-account.workers.dev" autocomplete="url" spellcheck="false" /></label>
+          <label class="field-label" for="relay-username">Owner username<input id="relay-username" class="text-input" type="text" value="${escapeHtml(state.relayUsername)}" placeholder="Your OWNER_USERNAME" autocomplete="username" maxlength="128" spellcheck="false" /></label>
+          <label class="field-label" for="relay-owner-password">Owner password<input id="relay-owner-password" class="text-input" type="password" placeholder="Your OWNER_PASSWORD" autocomplete="current-password" maxlength="256" spellcheck="false" /></label>
           <label class="field-label" for="relay-password">Relay access password — NOT your Gemini API key<input id="relay-password" class="text-input" type="password" placeholder="Your separate RELAY_ACCESS_TOKEN" autocomplete="off" maxlength="256" spellcheck="false" aria-describedby="password-help" /></label>
-          <p id="password-help" class="microcopy">The password stays in page memory, not browser storage or project exports. Reloading or disconnecting clears it. Only the Worker URL is remembered. Use a relay you control.</p>
-          <div class="action-strip"><button class="button button-primary" data-action="connect-gemini">${state.connecting ? 'Checking Gemini…' : 'Test & connect'}</button><button class="button button-secondary" data-action="disconnect-gemini" ${state.connection ? '' : 'disabled'}>Disconnect</button></div>
+          <p id="password-help" class="microcopy">Sign-in sends these three values to your Worker over HTTPS only; none of them are stored. This browser keeps just an opaque session token so the connection survives reloads. Signing out deletes it here and revokes it on the server. Only the Worker URL and that token are remembered.</p>
+          <div class="action-strip"><button class="button button-primary" data-action="connect-gemini">${state.connecting ? 'Signing in…' : 'Sign in &amp; test'}</button>${state.sessionUnverified ? `<button class="button button-secondary" data-action="recheck-gemini" ${state.connecting ? 'disabled' : ''}>Re-check saved session</button>` : ''}<button class="button button-secondary" data-action="disconnect-gemini" ${state.connection || sessionToken ? '' : 'disabled'}>Sign out</button></div>
         </fieldset>
-        <p class="microcopy">Testing checks model access without generating a prompt. After connecting, return to Workbench, approve sending the draft, and choose <strong>Refine with Gemini</strong>. Nothing is sent automatically.</p>
-        <div class="annotation-box"><p>This relay is for private, single-owner use. It is not a public multi-user AI service. Keep the access password private and set Google-side quota and billing controls.</p></div>
+        <p class="microcopy">Signing in checks model access without generating a prompt. A remembered connection never sends anything by itself: every draft still requires the consent checkbox on the Workbench. Nothing is sent automatically.</p>
+        <div class="annotation-box"><p>This relay is for private, single-owner use. It is not a public multi-user AI service. Keep your owner and relay passwords private and set Google-side quota and billing controls.</p></div>
       </section>
     </div>
   `;
@@ -447,28 +475,152 @@ function option(value: string, label: string, selected: string): string {
 
 async function connectGemini(): Promise<void> {
   if (busy()) return;
-  const password = document.querySelector<HTMLInputElement>('#relay-password')?.value ?? '';
+  const username = document.querySelector<HTMLInputElement>('#relay-username')?.value ?? '';
+  const ownerPassword = document.querySelector<HTMLInputElement>('#relay-owner-password')?.value ?? '';
+  const relayPassword = document.querySelector<HTMLInputElement>('#relay-password')?.value ?? '';
   state.relayUrl = document.querySelector<HTMLInputElement>('#relay-url')?.value ?? state.relayUrl;
+  state.relayUsername = username;
   state.connecting = true;
   connectedRelay = null;
+  sessionToken = null;
   state.connection = null;
+  state.sessionUnverified = false;
   state.shareWithGemini = false;
-  state.notice = 'Checking your relay, Gemini key, and model access…';
-  render(); // Remove the password field value before any network I/O.
+  state.notice = 'Signing in and checking Gemini model access…';
+  render(); // Remove credential field values before any network I/O.
   try {
-    const adapter = new GeminiRelay(state.relayUrl, password);
+    const session = await loginToRelay(state.relayUrl, { username, password: ownerPassword, relayPassword });
+    state.relayUrl = session.url;
+    try { localStorage.setItem(RELAY_URL_KEY, session.url); } catch { /* Optional URL preference only. */ }
+    let persisted = true;
+    try { localStorage.setItem(SESSION_TOKEN_KEY, session.sessionToken); } catch { persisted = false; }
+    sessionToken = session.sessionToken;
+    const adapter = new GeminiRelay(session.url, session.sessionToken);
     const status = await adapter.testConnection();
     connectedRelay = adapter;
     state.connection = status;
-    state.relayUrl = adapter.url;
-    try { localStorage.setItem(RELAY_URL_KEY, adapter.url); } catch { /* Optional URL preference only. */ }
-    state.notice = `Gemini connected (${status.model}). Return to Workbench and choose Refine with Gemini. Local mode still works without a provider call.`;
+    state.notice = persisted
+      ? `Gemini connected (${status.model}). This browser remembers the connection with an opaque session token until you sign out. Per-draft consent is still required before any draft is sent.`
+      : `Gemini connected (${status.model}). Browser storage is blocked, so this sign-in lasts only until the page reloads. Per-draft consent is still required before any draft is sent.`;
   } catch (error) {
-    state.notice = error instanceof Error ? error.message : 'Connection failed. Check the Worker setup.';
+    if (sessionToken && error instanceof RelayHttpError && error.status === 401) {
+      // The fresh session was rejected immediately (credentials rotated
+      // between login and check, or a wrong Worker): drop it locally.
+      clearStoredSession();
+      sessionToken = null;
+      state.notice = 'The relay rejected the session it had just issued. Check that the Worker secrets match the values you entered, then sign in again.';
+    } else if (sessionToken) {
+      // Sign-in succeeded but the model check did not: keep the session, keep
+      // the token stored, and say exactly what is and is not confirmed.
+      state.sessionUnverified = true;
+      state.notice = `Signed in, but the model check did not complete: ${error instanceof Error ? error.message : 'unknown error'} Your session was saved; choose Re-check saved session.`;
+    } else {
+      state.notice = error instanceof Error ? error.message : 'Connection failed. Check the Worker setup.';
+    }
   } finally {
     state.connecting = false;
     render();
   }
+}
+
+async function recheckSession(): Promise<void> {
+  if (busy()) return;
+  const token = sessionToken;
+  if (!token) {
+    state.sessionUnverified = false;
+    render();
+    return;
+  }
+  state.connecting = true;
+  state.notice = 'Re-checking your saved session…';
+  render();
+  try {
+    const adapter = new GeminiRelay(state.relayUrl, token);
+    const status = await adapter.testConnection();
+    connectedRelay = adapter;
+    state.connection = status;
+    state.sessionUnverified = false;
+    state.notice = `Saved session verified (${status.model}). Per-draft consent is still required before any draft is sent.`;
+  } catch (error) {
+    if (error instanceof RelayHttpError && error.status === 401) {
+      clearStoredSession();
+      sessionToken = null;
+      connectedRelay = null;
+      state.sessionUnverified = false;
+      state.notice = 'Your saved session was rejected by the server and has been cleared from this browser. Sign in again.';
+    } else {
+      state.sessionUnverified = true;
+      state.notice = `Your saved session still cannot be verified: ${error instanceof Error ? error.message : 'the relay is unreachable'} Nothing was cleared.`;
+    }
+  } finally {
+    state.connecting = false;
+    render();
+  }
+}
+
+async function signOutGemini(): Promise<void> {
+  if (state.connecting) return;
+  const token = sessionToken;
+  const url = state.relayUrl;
+  connectedRelay = null;
+  sessionToken = null;
+  state.connection = null;
+  state.sessionUnverified = false;
+  state.shareWithGemini = false;
+  let serverReport: string;
+  if (!token) {
+    serverReport = ' There was no session to revoke.';
+  } else {
+    try {
+      await new GeminiRelay(url, token).logout();
+      serverReport = ' The session was revoked on the server.';
+    } catch (error) {
+      // Never claim server-side revocation that did not happen: only a 401
+      // from the Worker means the record is already gone; anything else
+      // (network, rate limit, 5xx) leaves the outcome honestly unknown.
+      serverReport = error instanceof RelayHttpError && error.status === 401
+        ? ' The server confirmed no such session exists.'
+        : ' The server could not confirm revocation, so the session may still be valid there. It is cleared from this browser and will be rejected on its next check or when credentials rotate.';
+    }
+  }
+  clearStoredSession();
+  state.notice = `Signed out of this browser.${serverReport} Local mode is still available.`;
+  render();
+}
+
+// Validate the stored session once at boot. A rejected token (401) is
+// cleared; an unreachable relay keeps the token and reports the session as
+// unverified rather than falsely claiming it was revoked.
+async function restoreSession(): Promise<void> {
+  const token = savedSessionToken();
+  if (!token || !state.relayUrl) return;
+  let adapter: GeminiRelay;
+  try {
+    adapter = new GeminiRelay(state.relayUrl, token);
+  } catch {
+    clearStoredSession();
+    return;
+  }
+  sessionToken = token;
+  try {
+    const status = await adapter.testConnection();
+    connectedRelay = adapter;
+    state.connection = status;
+    state.sessionUnverified = false;
+    state.notice = `Saved Gemini session restored (${status.model}). Per-draft consent is still required before any draft is sent.`;
+  } catch (error) {
+    if (error instanceof RelayHttpError && error.status === 401) {
+      clearStoredSession();
+      sessionToken = null;
+      connectedRelay = null;
+      state.notice = 'Your saved Gemini session was rejected by the server and has been cleared from this browser. Sign in again.';
+    } else {
+      connectedRelay = null;
+      state.sessionUnverified = true;
+      state.notice = 'Your saved Gemini session could not be verified because the relay is unreachable. Nothing was cleared; choose Re-check saved session.';
+    }
+  }
+  render();
 }
 
 async function refine(useGemini = false): Promise<void> {
@@ -575,13 +727,8 @@ async function handleClick(event: MouseEvent): Promise<void> {
     case 'refine': await refine(); break;
     case 'refine-gemini': await refine(true); break;
     case 'connect-gemini': await connectGemini(); break;
-    case 'disconnect-gemini':
-      connectedRelay = null;
-      state.connection = null;
-      state.shareWithGemini = false;
-      state.notice = 'Disconnected. The relay password was cleared from page memory. Local mode is still available.';
-      render();
-      break;
+    case 'recheck-gemini': await recheckSession(); break;
+    case 'disconnect-gemini': await signOutGemini(); break;
     case 'download-gemini-guide': downloadText('gemini-setup.md', geminiSetupGuide, 'text/markdown'); break;
     case 'new-project':
       state.shareWithGemini = false;
@@ -701,12 +848,13 @@ async function handleInput(event: Event): Promise<void> {
     }
   }
   if (element.id === 'relay-url') state.relayUrl = element.value;
+  if (element.id === 'relay-username') state.relayUsername = element.value;
 }
 
 async function handleChange(event: Event): Promise<void> {
   const element = event.target as HTMLInputElement | HTMLSelectElement;
-  // A blur/change on connection inputs must not re-render and erase the password.
-  if (element.id === 'relay-url' || element.id === 'relay-password' || busy()) return;
+  // A blur/change on connection inputs must not re-render and erase the values.
+  if (['relay-url', 'relay-username', 'relay-password', 'relay-owner-password'].includes(element.id) || busy()) return;
   if (element.id === 'gemini-consent' && element instanceof HTMLInputElement) state.shareWithGemini = element.checked;
   if (['class-select', 'model-select', 'tier-select'].includes(element.id)) state.shareWithGemini = false;
   if (element.id === 'class-select') state.classSelection = element.value as ClassSelection;
@@ -740,6 +888,7 @@ async function boot(): Promise<void> {
   } catch {
     state.notice = 'Saved workspace could not be read, so a fresh in-memory workspace was started. Browser storage may be blocked or corrupted.';
     render();
+    void restoreSession();
     return;
   }
   state.project.frameworkVersion = state.project.frameworkVersion || FRAMEWORK_VERSION;
@@ -755,6 +904,10 @@ async function boot(): Promise<void> {
   // render() only refreshes the already-mounted shell; renderShell() would
   // register the root event listeners a second time.
   render();
+  // Validate any remembered session after the first paint: restore must never
+  // block boot, and a rejected or unreachable session is reported by
+  // restoreSession itself without touching local mode.
+  void restoreSession();
 }
 
 void boot();

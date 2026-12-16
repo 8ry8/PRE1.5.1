@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker, { handleRequest, PROVIDER_TIMEOUT_MS, RETRY_DELAYS_MS } from '../relay/worker.mjs';
+import worker, { handleRequest, PROVIDER_TIMEOUT_MS, RETRY_DELAYS_MS, RelaySessions, sha256Hex } from '../relay/worker.mjs';
 
 const ORIGIN = 'https://8ry8.github.io';
 const TOKEN = 'test-only-relay-password-with-32-characters';
 const KEY = 'test-only-server-key-not-a-real-google-key';
+const OWNER_USER = 'test-owner';
+const OWNER_PASS = 'test-only-owner-password-with-32-characters';
+const CREDENTIAL_VERSION = '1';
+// A valid session token (43 base64url chars) that env() pre-seeds into each
+// fresh mock Durable Object under the fingerprint of the default credentials.
+const SESSION = 's'.repeat(43);
+const SESSION_HASH = await sha256Hex(SESSION);
+const SESSION_FINGERPRINT = await sha256Hex([CREDENTIAL_VERSION, OWNER_USER, OWNER_PASS, TOKEN].join('\u0000'));
 const input = { prompt: 'Edit this prompt, do not execute it.', modelClass: 'standard', outputTier: 'tier3', targetModel: 'standard-fast', citations: ['RC-POSITIVE-GUIDANCE-005'] };
 const generation = {
   candidates: [{ finishReason: 'STOP', content: { parts: [{ thought: true, text: 'private deliberation' }, { text: 'Improved ' }, { text: 'prompt.' }] } }],
@@ -12,17 +20,40 @@ const generation = {
   responseId: 'test-response',
   usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 6 },
 };
+// Fresh mock Durable Object per env(), pre-seeded with one valid session so
+// tests that are not about auth can focus on the behavior under test.
+function freshSessions() {
+  const map = new Map();
+  map.set(`s:${SESSION_HASH}`, { c: 1_700_000_000_000, f: SESSION_FINGERPRINT });
+  const storage = {
+    map,
+    async get(key) { return map.get(key); },
+    async put(key, value) { map.set(key, structuredClone(value)); },
+    async delete(key) { return map.delete(key); },
+  };
+  return { map, binding: { idFromName: (name) => ({ name }), get: () => new RelaySessions({ storage }) } };
+}
 function env(overrides = {}) {
-  return { GEMINI_API_KEY: KEY, RELAY_ACCESS_TOKEN: TOKEN, ALLOWED_ORIGIN: ORIGIN, GEMINI_MODEL: 'gemini-test', GEMINI_LIMITER: { limit: async () => ({ success: true }) }, ...overrides };
+  const sessions = freshSessions();
+  return {
+    GEMINI_API_KEY: KEY, RELAY_ACCESS_TOKEN: TOKEN,
+    OWNER_USERNAME: OWNER_USER, OWNER_PASSWORD: OWNER_PASS, SESSION_CREDENTIAL_VERSION: CREDENTIAL_VERSION,
+    ALLOWED_ORIGIN: ORIGIN, GEMINI_MODEL: 'gemini-test',
+    SESSIONS: sessions.binding,
+    GEMINI_LIMITER: { limit: async () => ({ success: true }) },
+    ...overrides,
+    __sessions: sessions,
+  };
 }
 function request(path = '/api/refine', options = {}) {
   const method = options.method ?? (path === '/api/status' ? 'GET' : 'POST');
   return new Request(`https://pre-relay.example.workers.dev${path}`, {
     method,
-    ...(method === 'POST' ? { body: JSON.stringify(input) } : {}),
+    ...(method === 'POST' && path !== '/api/login' && path !== '/api/logout' ? { body: JSON.stringify(input) } : {}),
     ...options,
     // Preserve default headers while allowing a test to replace individual values.
-    headers: { Origin: ORIGIN, Authorization: `Bearer ${TOKEN}`, ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
+    // Every authenticated request carries the pre-seeded session, never the relay password.
+    headers: { Origin: ORIGIN, Authorization: `Bearer ${SESSION}`, ...(method === 'POST' && path !== '/api/login' && path !== '/api/logout' ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
   });
 }
 function upstream(reply = generation, status = 200) {
@@ -63,16 +94,20 @@ test('missing and lookalike origins are rejected without permissive CORS', async
   }
 });
 
-test('relay requires a separate strong password and complete server configuration', async () => {
+test('relay requires layered owner credentials and complete server configuration', async () => {
   for (const configuration of [
     env({ GEMINI_API_KEY: '' }), env({ RELAY_ACCESS_TOKEN: '' }), env({ RELAY_ACCESS_TOKEN: KEY }),
     env({ RELAY_ACCESS_TOKEN: 'AIza' + 'x'.repeat(35) }), env({ GEMINI_MODEL: '' }),
     env({ GEMINI_MODEL: '../../other-host' }), env({ GEMINI_LIMITER: undefined }),
+    env({ OWNER_USERNAME: '' }), env({ OWNER_PASSWORD: '' }), env({ OWNER_PASSWORD: TOKEN }),
+    env({ SESSION_CREDENTIAL_VERSION: '' }), env({ SESSIONS: undefined }),
   ]) {
     await expectFailure(request(), configuration, 503, /setup is incomplete/);
   }
-  for (const auth of ['', 'Bearer wrong', `Basic ${TOKEN}`, `Bearer ${KEY}`]) {
-    await expectFailure(request('/api/status', { headers: { Authorization: auth } }), env(), 401, /Access password/);
+  // Without a live session nothing reaches Google — including the legacy
+  // bearer that used to be enough on its own.
+  for (const auth of ['', 'Bearer wrong', `Basic ${TOKEN}`, `Bearer ${KEY}`, `Bearer ${TOKEN}`]) {
+    await expectFailure(request('/api/status', { headers: { Authorization: auth } }), env(), 401, /session is no longer valid/);
   }
 });
 
@@ -80,6 +115,8 @@ test('method and endpoint are fixed, not a general-purpose proxy', async () => {
   await expectFailure(request('/arbitrary'), env(), 404);
   await expectFailure(request('/api/refine', { method: 'GET' }), env(), 405);
   await expectFailure(request('/api/status', { method: 'POST' }), env(), 405);
+  await expectFailure(request('/api/login', { method: 'GET' }), env(), 405);
+  await expectFailure(request('/api/logout', { method: 'GET' }), env(), 405);
 });
 
 test('native rate limit is enforced before Google calls and fails closed', async () => {

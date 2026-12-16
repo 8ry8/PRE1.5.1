@@ -6,9 +6,20 @@ import { relayErrorHint, validateDeploymentSecrets, verifyRelayConnection, worke
 import { PROVIDER_TIMEOUT_MS } from '../relay/worker.mjs';
 
 const token = 'test-only-relay-password-with-32-characters';
+const ownerUsername = 'test-owner';
+const ownerPassword = 'test-only-owner-password-with-32-characters';
+const session = 's'.repeat(43);
 const url = 'https://pre-gemini-relay.test-account.workers.dev';
 const origin = 'https://8ry8.github.io';
-const secrets = { CLOUDFLARE_API_TOKEN: 'test-only-cloudflare-token', CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32), GEMINI_API_KEY: 'test-only-google-key', RELAY_ACCESS_TOKEN: token };
+const secrets = {
+  CLOUDFLARE_API_TOKEN: 'test-only-cloudflare-token',
+  CLOUDFLARE_ACCOUNT_ID: '1'.repeat(32),
+  GEMINI_API_KEY: 'test-only-google-key',
+  RELAY_ACCESS_TOKEN: token,
+  OWNER_USERNAME: ownerUsername,
+  OWNER_PASSWORD: ownerPassword,
+};
+const credentials = { ownerUsername, ownerPassword, relayPassword: token };
 
 test('deployment preflight reports missing secret names, never their values', () => {
   assert.throws(() => validateDeploymentSecrets({ ...secrets, GEMINI_API_KEY: '' }), (error) => {
@@ -16,11 +27,25 @@ test('deployment preflight reports missing secret names, never their values', ()
     for (const value of Object.values(secrets)) assert.equal(error.message.includes(value), false);
     return true;
   });
+  for (const name of ['RELAY_ACCESS_TOKEN', 'OWNER_USERNAME', 'OWNER_PASSWORD']) {
+    assert.throws(() => validateDeploymentSecrets({ ...secrets, [name]: '' }), (error) => {
+      assert.match(error.message, new RegExp(`Missing.*${name}`));
+      for (const value of Object.values(secrets)) assert.equal(error.message.includes(value), false);
+      return true;
+    });
+  }
   assert.doesNotThrow(() => validateDeploymentSecrets(secrets));
   assert.throws(() => validateDeploymentSecrets({ ...secrets, CLOUDFLARE_ACCOUNT_ID: 'not-an-account-id' }), /account ID/);
   for (const invalid of ['', 'short', 'AIza' + 'x'.repeat(35), secrets.GEMINI_API_KEY, 'x'.repeat(257)]) {
     assert.throws(() => validateDeploymentSecrets({ ...secrets, RELAY_ACCESS_TOKEN: invalid }));
+    assert.throws(() => validateDeploymentSecrets({ ...secrets, OWNER_PASSWORD: invalid }), /OWNER_PASSWORD/);
   }
+  // The owner pair must be distinct from every other credential.
+  assert.throws(() => validateDeploymentSecrets({ ...secrets, OWNER_PASSWORD: token }), /OWNER_PASSWORD/);
+  assert.throws(() => validateDeploymentSecrets({ ...secrets, OWNER_PASSWORD: secrets.GEMINI_API_KEY }), /OWNER_PASSWORD/);
+  assert.throws(() => validateDeploymentSecrets({ ...secrets, OWNER_PASSWORD: ownerUsername }), /OWNER_PASSWORD/);
+  assert.throws(() => validateDeploymentSecrets({ ...secrets, OWNER_USERNAME: ' leading-space' }), /OWNER_USERNAME/);
+  assert.throws(() => validateDeploymentSecrets({ ...secrets, OWNER_USERNAME: 'x'.repeat(129) }), /OWNER_USERNAME/);
 });
 
 test('deployment checks never send a password to an arbitrary or credential-bearing URL', () => {
@@ -30,31 +55,81 @@ test('deployment checks never send a password to an arbitrary or credential-bear
   }
 });
 
-test('post-deployment verification checks model access, not text generation', async () => {
+// Sign-in first, then the session-authenticated status check. The fetcher
+// branches on the path so tests can fail either half independently.
+function verifyFetcher({ login, status }) {
   const calls = [];
-  const result = await verifyRelayConnection(url, token, origin, async (...args) => {
+  const fetcher = async (...args) => {
     calls.push(args);
-    return Response.json({ connected: true, provider: 'Google Gemini', model: 'gemini-test' });
-  });
+    const isLogin = args[0].endsWith('/api/login');
+    const reply = isLogin ? login : status;
+    return typeof reply === 'function' ? reply(...args) : reply;
+  };
+  return { calls, fetcher };
+}
+const loginOk = () => Response.json({ token: session });
+const statusOk = () => Response.json({ connected: true, provider: 'Google Gemini', model: 'gemini-test' });
+
+test('post-deployment verification signs in, then checks model access — no text generation', async () => {
+  const { calls, fetcher } = verifyFetcher({ login: loginOk, status: statusOk });
+  const result = await verifyRelayConnection(url, credentials, origin, fetcher);
   assert.deepEqual(result, { url, model: 'gemini-test' });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0][0], url + '/api/status');
-  assert.equal(calls[0][1].method, 'GET');
-  assert.equal(calls[0][1].headers.Origin, origin);
-  assert.equal(calls[0][1].headers.Authorization, `Bearer ${token}`);
-  assert.equal(calls[0][1].redirect, 'error');
-  assert.equal(calls[0][1].body, undefined);
+  assert.equal(calls.length, 2);
+  const [loginUrl, loginOptions] = calls[0];
+  assert.equal(loginUrl, url + '/api/login');
+  assert.equal(loginUrl.includes(ownerPassword), false, 'credentials never appear in a URL');
+  assert.equal(loginUrl.includes(token), false);
+  assert.equal(loginOptions.method, 'POST');
+  assert.equal(loginOptions.headers.Origin, origin);
+  assert.equal(loginOptions.headers['Content-Type'], 'application/json');
+  assert.equal(loginOptions.redirect, 'error');
+  assert.deepEqual(JSON.parse(loginOptions.body), { username: ownerUsername, password: ownerPassword, relayPassword: token });
+  const [statusUrl, statusOptions] = calls[1];
+  assert.equal(statusUrl, url + '/api/status');
+  assert.equal(statusOptions.method, 'GET');
+  assert.equal(statusOptions.headers.Origin, origin);
+  assert.equal(statusOptions.headers.Authorization, `Bearer ${session}`);
+  assert.equal(statusOptions.redirect, 'error');
+  assert.equal(statusOptions.body, undefined);
+});
+
+test('failed sign-in is reported as a sign-in failure with the relay hint, never secrets', async () => {
+  await assert.rejects(verifyRelayConnection(url, credentials, origin, () => { throw new Error(token); }), (error) => {
+    assert.equal(error.message.includes(token), false);
+    assert.match(error.message, /sign-in check could not finish/);
+    return true;
+  });
+  const rejected = verifyFetcher({
+    login: () => Response.json({ error: 'Login credentials are incorrect.' }, { status: 401 }),
+    status: statusOk,
+  });
+  await assert.rejects(verifyRelayConnection(url, credentials, origin, rejected.fetcher), (error) => {
+    assert.match(error.message, /owner sign-in could not be verified/);
+    assert.match(error.message, /HTTP 401/);
+    assert.match(error.message, /Relay reported: Login credentials are incorrect/);
+    assert.equal(error.message.includes(ownerPassword), false);
+    return true;
+  });
+  const badToken = verifyFetcher({ login: () => Response.json({ token: 'too-short' }), status: statusOk });
+  await assert.rejects(verifyRelayConnection(url, credentials, origin, badToken.fetcher), (error) => {
+    assert.match(error.message, /owner sign-in could not be verified/);
+    assert.equal(error.message.includes('too-short'), false);
+    return true;
+  });
 });
 
 test('failed verification does not disclose raw network or provider errors', async () => {
-  for (const fetcher of [
+  for (const status of [
     async () => { throw new Error(token); },
     async () => new Response(token),
     async () => Response.json({ error: token }, { status: 502 }),
     async () => Response.json({ connected: true, provider: 'Google Gemini', model: `[${token}](https://evil.test)` }),
   ]) {
-    await assert.rejects(verifyRelayConnection(url, token, origin, fetcher), (error) => {
+    const { fetcher } = verifyFetcher({ login: loginOk, status });
+    await assert.rejects(verifyRelayConnection(url, credentials, origin, fetcher), (error) => {
       assert.equal(error.message.includes(token), false);
+      assert.equal(error.message.includes(ownerPassword), false);
+      assert.equal(error.message.includes(session), false);
       assert.match(error.message, /deployment completed/);
       return true;
     });
@@ -63,14 +138,16 @@ test('failed verification does not disclose raw network or provider errors', asy
 
 test('failed verification names the relay\'s own setup error so CI logs are actionable', async () => {
   const notFound = 'Gemini model not found. Set GEMINI_MODEL on the Worker to a model available to your key.';
-  await assert.rejects(verifyRelayConnection(url, token, origin, async () => Response.json({ error: notFound }, { status: 502 })), (error) => {
+  const { fetcher } = verifyFetcher({ login: loginOk, status: () => Response.json({ error: notFound }, { status: 502 }) });
+  await assert.rejects(verifyRelayConnection(url, credentials, origin, fetcher), (error) => {
     assert.match(error.message, /deployment completed/);
     assert.match(error.message, /HTTP 502/);
     assert.equal(error.message.includes(`Relay reported: ${notFound}`), true);
     return true;
   });
   // A successful status code with a malformed body is never decorated with a hint.
-  await assert.rejects(verifyRelayConnection(url, token, origin, async () => Response.json({ error: notFound, connected: false })), (error) => {
+  const { fetcher: malformed } = verifyFetcher({ login: loginOk, status: () => Response.json({ error: notFound, connected: false }) });
+  await assert.rejects(verifyRelayConnection(url, credentials, origin, malformed), (error) => {
     assert.equal(error.message.includes('Relay reported'), false);
     return true;
   });
@@ -112,6 +189,25 @@ test('relay configuration uses a valid model ID and disables extra preview URLs'
   assert.equal(config.vars.ALLOWED_ORIGIN, 'https://8ry8.github.io');
   assert.equal(config.workers_dev, true);
   assert.equal(config.preview_urls, false);
+});
+
+test('session store is a declared SQLite Durable Object with a bumpable credential version', async () => {
+  const text = await readFile(new URL('../relay/wrangler.jsonc', import.meta.url), 'utf8');
+  const { config, error } = ts.parseConfigFileTextToJson('wrangler.jsonc', text);
+  assert.equal(error, undefined);
+  // The binding the Worker's validConfig requires, and the migration that
+  // creates it. Without both, every request fails closed at deploy time.
+  assert.deepEqual(config.durable_objects, { bindings: [{ name: 'SESSIONS', class_name: 'RelaySessions' }] });
+  assert.equal(config.migrations.length, 1);
+  assert.deepEqual(config.migrations[0].new_sqlite_classes, ['RelaySessions']);
+  assert.equal(config.migrations[0].tag, 'v1');
+  // Non-secret revocation lever: bumping this value kills every session.
+  assert.match(config.vars.SESSION_CREDENTIAL_VERSION, /^[\x21-\x7e]{1,64}$/);
+  // Observability stays off: no prompts or credentials in application logs.
+  assert.equal(config.observability.enabled, false);
+  // The class is exported from the Worker module wrangler bundles.
+  const worker = await readFile(new URL('../relay/worker.mjs', import.meta.url), 'utf8');
+  assert.match(worker, /export class RelaySessions/);
 });
 
 test('the shipped fallback model is valid, distinct, and accepted by the Worker', async () => {
@@ -190,6 +286,13 @@ test('relay deploy is manual/main-only and secrets are isolated from Pages build
   assert.match(relay, /cloudflare\/wrangler-action@[a-f0-9]{40}/);
   assert.match(relay, /relay-deploy-check\.mjs validate/);
   assert.match(relay, /relay-deploy-check\.mjs verify/);
-  assert.doesNotMatch(pages, /secrets\.(GEMINI_API_KEY|RELAY_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN)/);
+  // The owner sign-in pair rides the same guarded path as the other private
+  // values: preflight validation, stdin secret upload, and the verify step —
+  // and never the Pages build.
+  for (const name of ['OWNER_USERNAME', 'OWNER_PASSWORD']) {
+    assert.equal((relay.match(new RegExp(name, 'g')) ?? []).length >= 3, true, `${name} must reach validate, deploy, and verify`);
+    assert.doesNotMatch(pages, new RegExp(`secrets\\.${name}`));
+  }
+  assert.doesNotMatch(pages, /secrets\.(GEMINI_API_KEY|RELAY_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|OWNER_USERNAME|OWNER_PASSWORD)/);
   assert.doesNotMatch(relay, /VITE_.*(KEY|TOKEN)/);
 });
